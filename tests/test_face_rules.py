@@ -6,11 +6,13 @@
 原理：用空壳模块把 astrbot 依赖桩掉，直接加载插件源码，测纯逻辑。
 """
 import importlib.util
+import io
 import logging
 import os
 import re
 import sys
 import types
+from unittest.mock import patch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MAIN = os.path.join(ROOT, "plugin", "astrbot_plugin_face_convert", "main.py")
@@ -27,6 +29,11 @@ def _stub(name, **attrs):
 class _Star:
     def __init__(self, *a, **k):
         self.context = a[0] if a else None
+
+
+class _At:
+    def __init__(self, qq):
+        self.qq = qq
 
 
 class _Plain:
@@ -80,13 +87,13 @@ _stub("astrbot.core")
 _stub("astrbot.core.message")
 _stub(
     "astrbot.core.message.components",
-    At=object,
+    At=_At,
     Face=_Face,
-    Image=object,
+    Image=type("Image", (), {}),
     Plain=_Plain,
     Record=_Record,
-    Reply=object,
-    Video=object,
+    Reply=type("Reply", (), {}),
+    Video=type("Video", (), {}),
 )
 _stub("astrbot.core.star")
 _stub("astrbot.core.star.session_llm_manager", SessionServiceManager=object)
@@ -250,8 +257,10 @@ check("scrub-drafts-unwrap", resp.completion_text == want, repr(resp.completion_
 
 # 11) 身份标记四象限（issue #18：主人私聊也必须带平台身份映射）
 class _InEvent:
-    def __init__(self, sid, name, group="", private=False, text="在吗"):
+    def __init__(self, sid, name, group="", private=False, text="在吗", *, admin=False, messages=()):
         self._sid, self._name, self._group, self._private = sid, name, group, private
+        self._admin = admin
+        self._messages = messages
         self.message_str = text
         self.is_wake = True
         self._extra = {}
@@ -268,8 +277,11 @@ class _InEvent:
     def is_private_chat(self):
         return self._private
 
+    def is_admin(self):
+        return self._admin
+
     def get_messages(self):
-        return []
+        return self._messages
 
     def get_self_id(self):
         return "999"
@@ -281,25 +293,49 @@ class _InEvent:
         self._extra[key] = value
 
 
-plugin.admins = ["123456"]
+# 默认配置只认数字账号；每个事件单独给出当前会话的管理员判定。
+def _open_fixture(path, *args, **kwargs):
+    if os.path.basename(path) == "cmd_config.json":
+        return io.StringIO('{"admins_id": ["123456"]}')
+    return open(path, *args, **kwargs)
+
+
+with patch.object(mod, "open", _open_fixture, create=True):
+    plugin = mod.FaceConvertPlugin(None)
+
+mention = _At("999")
 for label, ev, want in (
-    ("group-admin", _InEvent("123456", "主号", group="g1"), "[主人(123456)] 在吗"),
+    ("group-admin", _InEvent("123456", "主号", group="g1", admin=True), "[主人(123456)] 在吗"),
     ("group-member", _InEvent("222", "小明", group="g1"), "[小明(222)] 在吗"),
-    ("private-admin", _InEvent("123456", "主号", private=True), "[主人(123456)] 在吗"),
+    ("private-admin", _InEvent("123456", "主号", private=True, admin=True), "[主人(123456)] 在吗"),
     ("private-guest", _InEvent("333", "访客", private=True), "[主人的朋友 访客(333)] 在吗"),
-    ("other-channel", _InEvent("123456", "主号"), "在吗"),
+    ("other-channel", _InEvent("123456", "主号", admin=True), "在吗"),
+    ("official-private-admin", _InEvent("user-openid", "", private=True, admin=True),
+     "[主人(user-openid)] 在吗"),
+    ("official-group-admin-at", _InEvent("member-openid", "", group="g1", admin=True, messages=(mention, _Plain("在吗"))),
+     "[主人(member-openid)] 在吗"),
+    ("official-group-member-at", _InEvent("member-openid", "", group="g2", messages=(mention, _Plain("在吗"))),
+     "[群友(member-openid)] 在吗"),
+    ("official-private-guest", _InEvent("user-openid", "", private=True), "[主人的朋友(user-openid)] 在吗"),
+    ("default-only-private", _InEvent("123456", "访客", private=True), "[主人的朋友 访客(123456)] 在吗"),
+    ("default-only-group", _InEvent("123456", "小明", group="g1"), "[小明(123456)] 在吗"),
+    ("group-empty-wake-admin", _InEvent("member-openid", "", group="g1", admin=True, text=""),
+     "[主人(member-openid)] （喊了你一声）"),
+    ("group-empty-wake-member", _InEvent("member-openid", "", group="g2", text=""),
+     "[群友(member-openid)] （喊了你一声）"),
+    ("group-at-only", _InEvent("member-openid", "", group="g1", text="", messages=(mention, _Plain(""))), ""),
 ):
     asyncio.run(plugin.inbound_face_to_text(ev))
     check("identity-tag: " + label, ev.message_str == want, repr(ev.message_str))
 
 # 已打过标签的不重复打
-ev = _InEvent("123456", "主号", private=True)
+ev = _InEvent("123456", "主号", private=True, admin=True)
 asyncio.run(plugin.inbound_face_to_text(ev))
 asyncio.run(plugin.inbound_face_to_text(ev))
 check("identity-tag: no-double", ev.message_str == "[主人(123456)] 在吗", repr(ev.message_str))
 
 # 私聊空消息不补「喊了你一声」（那是群聊专用）
-ev = _InEvent("123456", "主号", private=True, text="")
+ev = _InEvent("123456", "主号", private=True, text="", admin=True)
 asyncio.run(plugin.inbound_face_to_text(ev))
 check("identity-tag: private-empty", ev.message_str == "", repr(ev.message_str))
 
