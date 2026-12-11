@@ -215,12 +215,11 @@ class FaceConvertPlugin(Star):
         # 表情冷却：按会话记录她最近用过的脸 [(脸id, 时间戳)]（治"又发好多狗头"；
         # 早期版本是全局共享列表，会跨群串扰，已改为按会话隔离 + 时间过期）
         self._face_history: dict[str, list[tuple[int, float]]] = {}
-        # 听写/看图凭证与管理员名单。凭证按「独立配置 -> 环境变量 ->
+        # 听写/看图凭证按「独立配置 -> 环境变量 ->
         # 旧版 dashscope_tts provider」顺序解析，不再绑定 TTS 的 id。
         self.asr_key = ""
         self.asr_model = str(self.cfg.get("asr_model") or "qwen3-asr-flash")
         self.vl_model = str(self.cfg.get("vl_model") or "qwen3-vl-plus")
-        self.admins: list[str] = []
         key_source = "未配置"
         try:
             self.asr_key = str(self.cfg.get("asr_api_key") or "").strip()
@@ -251,7 +250,6 @@ class FaceConvertPlugin(Star):
                             "DASHSCOPE_API_KEY 以彻底解耦。"
                         )
                         break
-            self.admins = [str(a).strip() for a in (cfg.get("admins_id") or [])]
         except Exception as e:
             logger.warning(f"[face_convert] 读取 ASR 凭证失败: {e}")
         logger.info(
@@ -752,7 +750,7 @@ class FaceConvertPlugin(Star):
                 is_group = bool(event.get_group_id())
                 if is_group or event.is_private_chat():
                     name = re.sub(r"[\[\]\r\n]", "", (event.get_sender_name() or "").strip())[:16]
-                    if sid in self.admins:
+                    if event.is_admin():
                         tag = f"主人({sid})"
                     elif is_group:
                         tag = f"{name}({sid})" if name else f"群友({sid})"
